@@ -1,0 +1,344 @@
+// ============================================================
+// AnimLayerPro_SwapProbe.dsa
+// ============================================================
+// Validates the core operation behind AnimLayerPro "Layer Edit Mode":
+//   can we cleanly swap out DAZ's timeline contents for a figure,
+//   treating DAZ's native timeline as a swappable display buffer
+//   for whichever layer is currently being edited?
+//
+// Run #1: snapshots current anim -> clears all keys -> writes a mock
+//         sway on one shoulder. Times each step. Reports which key-
+//         deletion API (if any) actually works in DazScript.
+// Run #2: clears mock -> restores original from snapshot -> verifies
+//         round-trip fidelity (should be zero diffs vs original).
+//
+// Between runs, scrub DAZ's native timeline + open the dope sheet
+// to visually confirm the swap. If DAZ shows the new keys as native
+// (draggable, editable in DAZ's own tools) then Option A is viable.
+// ============================================================
+
+if (typeof SWAP_STATE === "undefined") {
+    SWAP_STATE = { snapshot: null, onMock: false, clearMethod: null };
+}
+var SS = SWAP_STATE;
+
+var CHANNELS = ["xRot", "yRot", "zRot", "xPos", "yPos", "zPos",
+                "xScale", "yScale", "zScale", "scale"];
+var GETTERS = {
+    xRot:   "getXRotControl",   yRot:   "getYRotControl",   zRot:   "getZRotControl",
+    xPos:   "getXPosControl",   yPos:   "getYPosControl",   zPos:   "getZPosControl",
+    xScale: "getXScaleControl", yScale: "getYScaleControl", zScale: "getZScaleControl",
+    scale:  "getScaleControl"
+};
+
+function getProp(bone, ch) { return bone[GETTERS[ch]](); }
+
+// ------------------------------------------------------------
+//  SNAPSHOT / RESTORE (known-working DazScript calls)
+// ------------------------------------------------------------
+
+function snapshotFigure(skel) {
+    var bones = skel.getAllBones();
+    var snap = {};
+    for (var i = 0; i < bones.length; i++) {
+        var bone = bones[i];
+        var name = bone.getName();
+        var boneSnap = {};
+        var hadAny = false;
+        for (var c = 0; c < CHANNELS.length; c++) {
+            var prop = getProp(bone, CHANNELS[c]);
+            var n = prop.getNumKeys();
+            if (n === 0) continue;
+            var keys = [];
+            for (var k = 0; k < n; k++) {
+                keys.push({ time: prop.getKeyTime(k), value: prop.getKeyValue(k) });
+            }
+            boneSnap[CHANNELS[c]] = keys;
+            hadAny = true;
+        }
+        if (hadAny) snap[name] = boneSnap;
+    }
+    return snap;
+}
+
+function writeSnapshot(skel, snap) {
+    var bones = skel.getAllBones();
+    for (var i = 0; i < bones.length; i++) {
+        var bone = bones[i];
+        var boneSnap = snap[bone.getName()];
+        if (!boneSnap) continue;
+        for (var c = 0; c < CHANNELS.length; c++) {
+            var keys = boneSnap[CHANNELS[c]];
+            if (!keys) continue;
+            var prop = getProp(bone, CHANNELS[c]);
+            for (var k = 0; k < keys.length; k++) {
+                prop.setValue(keys[k].time, keys[k].value);
+            }
+        }
+    }
+}
+
+function countKeys(snap) {
+    var n = 0;
+    for (var bn in snap) for (var ch in snap[bn]) n += snap[bn][ch].length;
+    return n;
+}
+
+// ------------------------------------------------------------
+//  CLEAR ALL KEYS (the actual unknown)
+//  Probes a sequence of possible APIs on the first property
+//  with keys, caches the winner, reuses it for all others.
+// ------------------------------------------------------------
+
+function tryClear(prop, methodName) {
+    try {
+        if (typeof prop[methodName] !== "function") return false;
+        prop[methodName]();
+        return prop.getNumKeys() === 0;
+    } catch (e) {
+        return false;
+    }
+}
+
+function tryClearByTime(prop) {
+    try {
+        if (typeof prop.deleteKey !== "function") return false;
+        var safety = 10000;
+        while (prop.getNumKeys() > 0 && safety-- > 0) {
+            prop.deleteKey(prop.getKeyTime(0));
+        }
+        return prop.getNumKeys() === 0;
+    } catch (e) { return false; }
+}
+
+function tryClearByIndex(prop) {
+    try {
+        if (typeof prop.deleteKey !== "function") return false;
+        var safety = 10000;
+        while (prop.getNumKeys() > 0 && safety-- > 0) {
+            prop.deleteKey(0);
+        }
+        return prop.getNumKeys() === 0;
+    } catch (e) { return false; }
+}
+
+function findClearMethod(prop) {
+    var candidates = ["deleteAllKeys", "removeAllKeys", "clearKeys", "clearAllKeys"];
+    for (var i = 0; i < candidates.length; i++) {
+        if (tryClear(prop, candidates[i])) return candidates[i];
+    }
+    // If we got here, the prop was cleared by one of the above that threw
+    // after partial success, OR nothing worked. Refresh and try per-key.
+    if (prop.getNumKeys() === 0) return "(cleared by unknown method above)";
+    if (tryClearByTime(prop)) return "deleteKey(time) loop";
+    if (tryClearByIndex(prop)) return "deleteKey(index) loop";
+    return null;
+}
+
+function clearProp(prop, method) {
+    if (prop.getNumKeys() === 0) return;
+    if (method === "deleteAllKeys") prop.deleteAllKeys();
+    else if (method === "removeAllKeys") prop.removeAllKeys();
+    else if (method === "clearKeys") prop.clearKeys();
+    else if (method === "clearAllKeys") prop.clearAllKeys();
+    else if (method === "deleteKey(time) loop") {
+        var safety = 10000;
+        while (prop.getNumKeys() > 0 && safety-- > 0) prop.deleteKey(prop.getKeyTime(0));
+    } else if (method === "deleteKey(index) loop") {
+        var safety = 10000;
+        while (prop.getNumKeys() > 0 && safety-- > 0) prop.deleteKey(0);
+    }
+}
+
+function clearAllKeys(skel) {
+    var bones = skel.getAllBones();
+    // Find a prop that has keys, use it to discover the method
+    var method = SS.clearMethod;
+    if (!method) {
+        outer: for (var i = 0; i < bones.length; i++) {
+            for (var c = 0; c < CHANNELS.length; c++) {
+                var prop = getProp(bones[i], CHANNELS[c]);
+                if (prop.getNumKeys() > 0) {
+                    method = findClearMethod(prop);
+                    break outer;
+                }
+            }
+        }
+        if (!method) throw "No key-deletion API found on DzFloatProperty.";
+        SS.clearMethod = method;
+    }
+    // Apply to all
+    for (var i = 0; i < bones.length; i++) {
+        for (var c = 0; c < CHANNELS.length; c++) {
+            clearProp(getProp(bones[i], CHANNELS[c]), method);
+        }
+    }
+    return method;
+}
+
+// ------------------------------------------------------------
+//  MOCK ANIMATION (simple sway on shoulder)
+// ------------------------------------------------------------
+
+function buildMockAnim(skel) {
+    var fps = Scene.getTimeStep().valueOf();
+    var boneName = null;
+    var candidates = ["lShldrBend", "lShldr", "l_upperarm"];
+    for (var i = 0; i < candidates.length; i++) {
+        if (skel.findBone(candidates[i])) { boneName = candidates[i]; break; }
+    }
+    if (!boneName) return null;
+    // zRot is the visible "bend" axis on G8 shoulders (raises the arm).
+    // yRot is a secondary axis that should also move visibly on most rigs.
+    // Writing both guarantees we see character motion regardless of rig specifics.
+    var mock = {};
+    mock[boneName] = { zRot: [], yRot: [] };
+    for (var f = 0; f <= 60; f += 10) {
+        var phase = f / 60 * Math.PI * 2;
+        mock[boneName].zRot.push({ time: DzTime(f * fps), value: 45 * Math.sin(phase) });
+        mock[boneName].yRot.push({ time: DzTime(f * fps), value: 20 * Math.cos(phase) });
+    }
+    return { anim: mock, bone: boneName, channels: "zRot + yRot" };
+}
+
+// ------------------------------------------------------------
+//  FIDELITY CHECK
+// ------------------------------------------------------------
+
+function compareSnapshots(a, b) {
+    var diffs = 0;
+    for (var bn in a) {
+        for (var ch in a[bn]) {
+            var orig = a[bn][ch];
+            var now = (b[bn] && b[bn][ch]) ? b[bn][ch] : [];
+            if (orig.length !== now.length) { diffs++; continue; }
+            for (var k = 0; k < orig.length; k++) {
+                if (Math.abs(orig[k].time.valueOf() - now[k].time.valueOf()) > 0.5) diffs++;
+                if (Math.abs(orig[k].value - now[k].value) > 0.0001) diffs++;
+            }
+        }
+    }
+    // Also check for extra bones/channels in b not in a
+    for (var bn in b) {
+        for (var ch in b[bn]) {
+            if (!a[bn] || !a[bn][ch]) diffs += b[bn][ch].length;
+        }
+    }
+    return diffs;
+}
+
+// ------------------------------------------------------------
+//  MAIN
+// ------------------------------------------------------------
+
+var oNode = Scene.getPrimarySelection();
+var skel = null;
+if (oNode) {
+    if (oNode.inherits("DzSkeleton")) skel = oNode;
+    else if (oNode.inherits("DzBone")) skel = oNode.getSkeleton();
+}
+if (!skel) {
+    MessageBox.information("Select a G8 or G9 figure (or one of its bones) first.",
+                           "No Selection", "&OK");
+    throw "No selection";
+}
+
+print("============================================");
+print("  AnimLayerPro SWAP PROBE");
+print("  Figure: " + skel.getLabel() + " (" + skel.getName() + ")");
+print("============================================");
+
+if (!SS.onMock) {
+    // --- FORWARD: base -> mock ---
+    print("[1/3] Snapshotting current animation...");
+    var t0 = new Date().getTime();
+    SS.snapshot = snapshotFigure(skel);
+    var t1 = new Date().getTime();
+    var snapKeys = countKeys(SS.snapshot);
+    print("      " + snapKeys + " keys captured in " + (t1 - t0) + "ms");
+
+    if (snapKeys === 0) {
+        print("      !! Figure has no keyframes. Load an animation first.");
+        throw "No animation";
+    }
+
+    print("[2/3] Clearing all keyframes from DAZ timeline...");
+    beginUndo();
+    t0 = new Date().getTime();
+    var method;
+    try {
+        method = clearAllKeys(skel);
+    } catch (e) {
+        acceptUndo("AnimLayerPro Swap Probe - Clear (failed)");
+        print("      !! FAILED: " + e);
+        print("      Swap mode is NOT viable in pure DazScript. Fallback:");
+        print("        - C++ plugin has direct SDK access to deleteAllKeys");
+        print("        - Or use 'mini-timeline inside pane' UX (Option B)");
+        throw e;
+    }
+    t1 = new Date().getTime();
+    print("      Cleared in " + (t1 - t0) + "ms using: " + method);
+
+    var mock = buildMockAnim(skel);
+    if (!mock) {
+        acceptUndo("AnimLayerPro Swap Probe - Clear only");
+        print("      !! No compatible shoulder bone found for mock.");
+        throw "No mock bone";
+    }
+
+    print("[3/3] Writing mock sway on " + mock.bone + " " + mock.channels + "...");
+    t0 = new Date().getTime();
+    writeSnapshot(skel, mock.anim);
+    t1 = new Date().getTime();
+    print("      " + countKeys(mock.anim) + " mock keys written in " + (t1 - t0) + "ms");
+    acceptUndo("AnimLayerPro Swap Probe - Swap to Mock");
+
+    SS.onMock = true;
+    print("");
+    print(">>> SWAPPED TO MOCK ANIMATION.");
+    print(">>> Verify in DAZ:");
+    print("      1. Scrub timeline 0-60 -> left shoulder should sway visibly");
+    print("         (arm raises/lowers + rotates forward/back)");
+    print("      2. Open dope sheet / timeline -> mock keys on " + mock.bone);
+    print("         zRot + yRot ONLY; all other channels (rotation, translation,");
+    print("         scale) empty across the entire figure");
+    print("      3. Try dragging a mock key in the dope sheet -> should work");
+    print("         (confirms DAZ treats them as native keys)");
+    print(">>> Then run this script again to swap back.");
+
+} else {
+    // --- REVERSE: mock -> base ---
+    print("[1/3] Clearing mock keyframes...");
+    beginUndo();
+    var t0 = new Date().getTime();
+    var method = clearAllKeys(skel);
+    var t1 = new Date().getTime();
+    print("      Cleared in " + (t1 - t0) + "ms using: " + method);
+
+    print("[2/3] Restoring original animation from snapshot...");
+    t0 = new Date().getTime();
+    writeSnapshot(skel, SS.snapshot);
+    t1 = new Date().getTime();
+    print("      " + countKeys(SS.snapshot) + " keys restored in " + (t1 - t0) + "ms");
+    acceptUndo("AnimLayerPro Swap Probe - Restore");
+
+    print("[3/3] Round-trip fidelity check...");
+    t0 = new Date().getTime();
+    var after = snapshotFigure(skel);
+    var diffs = compareSnapshots(SS.snapshot, after);
+    t1 = new Date().getTime();
+    print("      Re-snapshot in " + (t1 - t0) + "ms");
+    print("      Diffs vs original: " + diffs + " " + (diffs === 0 ? "(PERFECT)" : "(!!)"));
+
+    SS.onMock = false;
+    SS.snapshot = null;
+    print("");
+    if (diffs === 0) {
+        print(">>> ROUND-TRIP PASSED. Swap-mode is viable for Layer Edit UX.");
+    } else {
+        print(">>> ROUND-TRIP HAD DRIFT. Investigate before building on this.");
+    }
+    print(">>> Verify DAZ timeline shows original animation again.");
+}
+
+print("============================================");

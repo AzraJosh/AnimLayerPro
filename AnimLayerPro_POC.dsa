@@ -1,0 +1,883 @@
+// ============================================================
+// AnimLayerPro_POC.dsa - Proof of Concept
+// ============================================================
+// Timeline-aware animation layers for Daz Studio.
+// Shadow store: all layer keyframes live in JS memory.
+// DAZ is only touched ONCE per frame (single batch write).
+//
+// Architecture: Action-menu dialog that opens/closes freely.
+// Global state persists between runs via ALP_Store.
+// DzTimer runs in background for frame-change polling.
+// No modal blocking - you close the dialog, pose freely,
+// reopen by running the script again.
+//
+// Workflow:
+//   1. Run script -> dialog opens
+//   2. "Import Base" to pull DAZ animation into shadow store
+//   3. Create additive/override layers
+//   4. Close dialog (Cancel) -> pose your figure freely
+//   5. Run script again -> dialog reopens with state intact
+//   6. "Capture Pose" grabs current pose into active layer
+//   7. Scrub timeline - layers blend via background timer
+//   8. "Bake to DAZ" writes final result back
+// ============================================================
+
+// ================================================================
+//  CONSTANTS
+// ================================================================
+
+var CHANNELS = ["xRot", "yRot", "zRot", "xPos", "yPos", "zPos"];
+var BLEND_ADDITIVE = 0;
+var BLEND_OVERRIDE = 1;
+
+// ================================================================
+//  PERSISTENT GLOBAL STATE
+// ================================================================
+// ALP_Store lives across script runs. First run initializes it.
+// Re-running the script reopens the UI with state intact.
+
+if (typeof ALP_Store === "undefined") {
+    ALP_Store = {
+        layers: [],
+        nextId: 1,
+        figureRef: null,
+        figureName: "",
+        figureLabel: "",
+        figureGen: "",
+        genGroups: null,
+        boneToGroup: {},
+        restPose: {},
+        lastApplied: {},
+        lastFrame: -1,
+        jcmCache: null,
+        jcmsDisabled: false,
+        activeLayerIndex: 0,
+        boneNames: [],
+        perfLog: [],
+        scrubbing: false,
+        lastScrubTime: 0,
+        timer: null,
+        timerRunning: false,
+        initialized: false
+    };
+}
+
+var S = ALP_Store; // shorthand
+
+// ================================================================
+//  F-CURVE ENGINE (pure math, zero DAZ calls)
+// ================================================================
+
+function evalCurve(curve, frame) {
+    if (!curve || curve.length === 0) return null;
+    if (frame <= curve[0].frame) return curve[0].value;
+    if (frame >= curve[curve.length - 1].frame) return curve[curve.length - 1].value;
+
+    var lo = 0, hi = curve.length - 1;
+    while (hi - lo > 1) {
+        var mid = Math.floor((lo + hi) / 2);
+        if (curve[mid].frame <= frame) lo = mid;
+        else hi = mid;
+    }
+
+    var k0 = curve[lo], k1 = curve[hi];
+    var t = (frame - k0.frame) / (k1.frame - k0.frame);
+    return k0.value + (k1.value - k0.value) * t;
+}
+
+function insertKey(curve, frame, value) {
+    for (var i = 0; i < curve.length; i++) {
+        if (curve[i].frame === frame) { curve[i].value = value; return; }
+        if (curve[i].frame > frame) { curve.splice(i, 0, { frame: frame, value: value }); return; }
+    }
+    curve.push({ frame: frame, value: value });
+}
+
+// ================================================================
+//  BONE GROUPS (G8 + G9)
+// ================================================================
+
+var BoneGroups = {};
+BoneGroups.groupOrder = ["hip","torso","headNeck","leftArm","rightArm","leftHand","rightHand","leftLeg","rightLeg"];
+
+BoneGroups.g8 = {
+    hip:["hip"],
+    torso:["pelvis","abdomenLower","abdomen2","chest","chest_2","lCollar","rCollar","lPectoral","rPectoral"],
+    headNeck:["neck","neck_2","head"],
+    leftArm:["lShldr","lShldrTwist","lForeArm","lWrist"],
+    rightArm:["rShldr","rShldrTwist","rForeArm","rWrist"],
+    leftHand:["lHand","lThumb1","lThumb2","lThumb3","lCarpal1","lIndex1","lIndex2","lIndex3","lCarpal2-1","lMid1","lMid2","lMid3","lCarpal3","lRing1","lRing2","lRing3","lCarpal2","lPinky1","lPinky2","lPinky3"],
+    rightHand:["rHand","rThumb1","rThumb2","rThumb3","rCarpal1","rIndex1","rIndex2","rIndex3","rCarpal2","rMid1","rMid2","rMid3","rCarpal3","rRing1","rRing2","rRing3","rCarpal4","rPinky1","rPinky2","rPinky3"],
+    leftLeg:["lThigh","lThighTwist","lShin","lFoot","lMetatarsals","lToe"],
+    rightLeg:["rThigh","rThighTwist","rShin","rFoot","rMetatarsals","rToe"]
+};
+
+BoneGroups.g9 = {
+    hip:["hip"],
+    torso:["pelvis","spine1","spine2","spine3","spine4","l_shoulder","r_shoulder","l_pectoral","r_pectoral"],
+    headNeck:["neck1","neck2","head"],
+    leftArm:["l_upperarm","l_forearm","l_upperarmtwist1","l_upperarmtwist2","l_forearmtwist1","l_forearmtwist2"],
+    rightArm:["r_upperarm","r_forearm","r_upperarmtwist1","r_upperarmtwist2","r_forearmtwist1","r_forearmtwist2"],
+    leftHand:["l_hand","l_thumb1","l_thumb2","l_thumb3","l_index1","l_index2","l_index3","l_mid1","l_mid2","l_mid3","l_ring1","l_ring2","l_ring3","l_pinky1","l_pinky2","l_pinky3"],
+    rightHand:["r_hand","r_thumb1","r_thumb2","r_thumb3","r_index1","r_index2","r_index3","r_mid1","r_mid2","r_mid3","r_ring1","r_ring2","r_ring3","r_pinky1","r_pinky2","r_pinky3"],
+    leftLeg:["l_thigh","l_shin","l_foot","l_toes","l_metatarsal"],
+    rightLeg:["r_thigh","r_shin","r_foot","r_toes","r_metatarsal"]
+};
+
+BoneGroups.detectGen = function (skeleton) {
+    if (skeleton.findBone("l_thigh")) return "g9";
+    if (skeleton.findBone("l_upperarm")) return "g9";
+    if (skeleton.findBone("lThigh")) return "g8";
+    if (skeleton.findBone("lShldr")) return "g8";
+    if (skeleton.findBone("lThighBend")) return "g8";
+    if (skeleton.findBone("abdomenLower")) return "g8";
+    return "unknown";
+};
+
+BoneGroups.buildBoneToGroupMap = function (genGroups) {
+    var map = {};
+    for (var g = 0; g < BoneGroups.groupOrder.length; g++) {
+        var gk = BoneGroups.groupOrder[g];
+        var bones = genGroups[gk];
+        if (!bones) continue;
+        for (var i = 0; i < bones.length; i++) map[bones[i]] = gk;
+    }
+    return map;
+};
+
+BoneGroups.defaultMask = function () {
+    var mask = {};
+    for (var i = 0; i < BoneGroups.groupOrder.length; i++) mask[BoneGroups.groupOrder[i]] = true;
+    return mask;
+};
+
+// ================================================================
+//  INIT (only runs once per figure)
+// ================================================================
+
+function initFigure(skeleton) {
+    var gen = BoneGroups.detectGen(skeleton);
+    var genGroups = (gen === "g9") ? BoneGroups.g9 : (gen === "g8") ? BoneGroups.g8 : null;
+
+    S.figureRef = skeleton;
+    S.figureName = skeleton.getName();
+    S.figureLabel = skeleton.getLabel();
+    S.figureGen = gen;
+    S.genGroups = genGroups;
+    S.boneToGroup = genGroups ? BoneGroups.buildBoneToGroupMap(genGroups) : {};
+
+    var bones = skeleton.getAllBones();
+    S.boneNames = [];
+    S.restPose = {};
+    for (var i = 0; i < bones.length; i++) {
+        var b = bones[i];
+        var name = b.getName();
+        S.boneNames.push(name);
+        S.restPose[name] = {
+            xRot: b.getXRotControl().getDefaultValue(),
+            yRot: b.getYRotControl().getDefaultValue(),
+            zRot: b.getZRotControl().getDefaultValue(),
+            xPos: b.getXPosControl().getDefaultValue(),
+            yPos: b.getYPosControl().getDefaultValue(),
+            zPos: b.getZPosControl().getDefaultValue()
+        };
+    }
+
+    S.lastApplied = {};
+    S.lastFrame = -1;
+    S.initialized = true;
+
+    return { gen: gen, boneCount: bones.length };
+}
+
+// ================================================================
+//  LAYER MANAGEMENT (all in-memory)
+// ================================================================
+
+function createLayer(name, mode) {
+    var layer = {
+        id: S.nextId++,
+        name: name || ("Layer " + S.nextId),
+        mode: (mode === BLEND_OVERRIDE) ? BLEND_OVERRIDE : BLEND_ADDITIVE,
+        weight: 1.0,
+        muted: false,
+        solo: false,
+        mask: BoneGroups.defaultMask(),
+        curves: {}
+    };
+    S.layers.push(layer);
+    S.activeLayerIndex = S.layers.length - 1;
+    return layer;
+}
+
+function removeLayer(index) {
+    if (index < 0 || index >= S.layers.length) return;
+    S.layers.splice(index, 1);
+    if (S.activeLayerIndex >= S.layers.length) {
+        S.activeLayerIndex = Math.max(0, S.layers.length - 1);
+    }
+}
+
+// ================================================================
+//  IMPORT / CAPTURE
+// ================================================================
+
+function readDazKeys(prop) {
+    var keys = [];
+    var numKeys = prop.getNumKeys();
+    if (numKeys === 0) return keys;
+    var fps = Scene.getTimeStep().valueOf();
+    for (var k = 0; k < numKeys; k++) {
+        var keyTime = prop.getKeyTime(k);
+        var keyVal = prop.getKeyValue(k);
+        var frame = Math.round(keyTime.valueOf() / fps);
+        keys.push({ frame: frame, value: keyVal });
+    }
+    return keys;
+}
+
+function importDazAnimation(layer) {
+    var skeleton = S.figureRef;
+    if (!skeleton) return 0;
+
+    var bones = skeleton.getAllBones();
+    var getters = {
+        xRot:"getXRotControl", yRot:"getYRotControl", zRot:"getZRotControl",
+        xPos:"getXPosControl", yPos:"getYPosControl", zPos:"getZPosControl"
+    };
+    var keyCount = 0;
+
+    for (var i = 0; i < bones.length; i++) {
+        var bone = bones[i];
+        var name = bone.getName();
+        for (var c = 0; c < CHANNELS.length; c++) {
+            var ch = CHANNELS[c];
+            var keys = readDazKeys(bone[getters[ch]]());
+            if (keys.length > 0) {
+                if (!layer.curves[name]) layer.curves[name] = {};
+                layer.curves[name][ch] = keys;
+                keyCount += keys.length;
+            }
+        }
+    }
+    return keyCount;
+}
+
+function captureCurrentPose(layer, frame) {
+    var skeleton = S.figureRef;
+    if (!skeleton) return;
+
+    var bones = skeleton.getAllBones();
+    for (var i = 0; i < bones.length; i++) {
+        var bone = bones[i];
+        var name = bone.getName();
+        var rest = S.restPose[name];
+        if (!rest) continue;
+
+        var vals = {
+            xRot: bone.getXRotControl().getValue(),
+            yRot: bone.getYRotControl().getValue(),
+            zRot: bone.getZRotControl().getValue(),
+            xPos: bone.getXPosControl().getValue(),
+            yPos: bone.getYPosControl().getValue(),
+            zPos: bone.getZPosControl().getValue()
+        };
+
+        for (var c = 0; c < CHANNELS.length; c++) {
+            var ch = CHANNELS[c];
+            if (Math.abs(vals[ch] - rest[ch]) > 0.0001) {
+                if (!layer.curves[name]) layer.curves[name] = {};
+                if (!layer.curves[name][ch]) layer.curves[name][ch] = [];
+                insertKey(layer.curves[name][ch], frame, vals[ch]);
+            }
+        }
+    }
+}
+
+// ================================================================
+//  BLEND ENGINE (pure math)
+// ================================================================
+
+function evaluateAtFrame(frame) {
+    var result = {};
+    for (var i = 0; i < S.boneNames.length; i++) {
+        var bn = S.boneNames[i];
+        var r = S.restPose[bn];
+        result[bn] = {
+            xRot: r.xRot, yRot: r.yRot, zRot: r.zRot,
+            xPos: r.xPos, yPos: r.yPos, zPos: r.zPos
+        };
+    }
+
+    var hasSolo = false;
+    for (var s = 0; s < S.layers.length; s++) {
+        if (S.layers[s].solo) { hasSolo = true; break; }
+    }
+
+    for (var li = 0; li < S.layers.length; li++) {
+        var layer = S.layers[li];
+        if (layer.muted) continue;
+        if (hasSolo && !layer.solo) continue;
+        if (layer.weight <= 0.0) continue;
+
+        var w = layer.weight;
+        var isOverride = (layer.mode === BLEND_OVERRIDE);
+
+        for (var bn in layer.curves) {
+            var group = S.boneToGroup[bn];
+            if (group && !layer.mask[group]) continue;
+
+            var boneCurves = layer.curves[bn];
+            var res = result[bn];
+            var rest = S.restPose[bn];
+            if (!res || !rest) continue;
+
+            for (var c = 0; c < CHANNELS.length; c++) {
+                var ch = CHANNELS[c];
+                var curve = boneCurves[ch];
+                if (!curve || curve.length === 0) continue;
+
+                var val = evalCurve(curve, frame);
+                if (val === null) continue;
+
+                if (isOverride) {
+                    res[ch] = res[ch] + (val - res[ch]) * w;
+                } else {
+                    res[ch] += (val - rest[ch]) * w;
+                }
+            }
+        }
+    }
+
+    return result;
+}
+
+// ================================================================
+//  APPLY TO DAZ (single batch write, dirty tracking)
+// ================================================================
+
+function applyToScene(blended, suppressJCMs) {
+    var skeleton = S.figureRef;
+    if (!skeleton) return 0;
+
+    if (suppressJCMs && !S.jcmsDisabled) setJCMsActive(false);
+
+    var bones = skeleton.getAllBones();
+    var written = 0;
+
+    beginUndo();
+    for (var i = 0; i < bones.length; i++) {
+        var bone = bones[i];
+        var name = bone.getName();
+        var data = blended[name];
+        if (!data) continue;
+
+        var prev = S.lastApplied[name];
+        if (prev) {
+            var dirty = false;
+            for (var c = 0; c < CHANNELS.length; c++) {
+                if (Math.abs(data[CHANNELS[c]] - prev[CHANNELS[c]]) > 0.0001) { dirty = true; break; }
+            }
+            if (!dirty) continue;
+        }
+
+        bone.beginEdit();
+        bone.getXRotControl().setValue(data.xRot);
+        bone.getYRotControl().setValue(data.yRot);
+        bone.getZRotControl().setValue(data.zRot);
+        bone.getXPosControl().setValue(data.xPos);
+        bone.getYPosControl().setValue(data.yPos);
+        bone.getZPosControl().setValue(data.zPos);
+        bone.finishEdit();
+        written++;
+
+        S.lastApplied[name] = {
+            xRot: data.xRot, yRot: data.yRot, zRot: data.zRot,
+            xPos: data.xPos, yPos: data.yPos, zPos: data.zPos
+        };
+    }
+    acceptUndo("AnimLayerPro - Apply");
+
+    return written;
+}
+
+// ================================================================
+//  BAKE TO DAZ TIMELINE
+// ================================================================
+
+function bakeToDaz(startFrame, endFrame) {
+    var skeleton = S.figureRef;
+    if (!skeleton) return;
+    var fps = Scene.getTimeStep().valueOf();
+    var totalFrames = endFrame - startFrame + 1;
+
+    if (S.jcmsDisabled) setJCMsActive(true);
+
+    beginUndo();
+    for (var f = startFrame; f <= endFrame; f++) {
+        var time = DzTime(f * fps);
+        var blended = evaluateAtFrame(f);
+        var bones = skeleton.getAllBones();
+        for (var i = 0; i < bones.length; i++) {
+            var bone = bones[i];
+            var data = blended[bone.getName()];
+            if (!data) continue;
+            bone.getXRotControl().setValue(time, data.xRot);
+            bone.getYRotControl().setValue(time, data.yRot);
+            bone.getZRotControl().setValue(time, data.zRot);
+            bone.getXPosControl().setValue(time, data.xPos);
+            bone.getYPosControl().setValue(time, data.yPos);
+            bone.getZPosControl().setValue(time, data.zPos);
+        }
+        if (f % 10 === 0) {
+            print("  ALP Bake: " + Math.round(((f - startFrame) / totalFrames) * 100) + "%");
+        }
+    }
+    acceptUndo("AnimLayerPro - Bake");
+    print("  ALP Bake complete: " + totalFrames + " frames");
+}
+
+// ================================================================
+//  JCM TOGGLE
+// ================================================================
+
+function setJCMsActive(active) {
+    var skeleton = S.figureRef;
+    if (!skeleton) return;
+
+    if (!S.jcmCache) {
+        S.jcmCache = [];
+        try {
+            var obj = skeleton.getObject();
+            if (!obj) return;
+            var numMods = obj.getNumModifiers();
+            for (var i = 0; i < numMods; i++) {
+                var mod = obj.getModifier(i);
+                var modName = mod.getName();
+                if (modName.indexOf("pJCM") !== 0 && modName.indexOf("CTRL") !== 0) continue;
+                var numProps = mod.getNumProperties();
+                for (var p = 0; p < numProps; p++) {
+                    var prop = mod.getProperty(p);
+                    if (!prop || !prop.hasControllers()) continue;
+                    var ctrlList = prop.getControllerList();
+                    if (!ctrlList) continue;
+                    for (var c = 0; c < ctrlList.length; c++) S.jcmCache.push(ctrlList[c]);
+                }
+            }
+        } catch (e) {}
+        print("  ALP: Cached " + S.jcmCache.length + " JCM links");
+    }
+
+    for (var i = 0; i < S.jcmCache.length; i++) {
+        try { S.jcmCache[i].active = active; } catch (e) {}
+    }
+    S.jcmsDisabled = !active;
+}
+
+// ================================================================
+//  FRAME-CHANGE HANDLER (called by DzTimer)
+// ================================================================
+
+function onTimerTick() {
+    // Safety: check figure ref still valid
+    try {
+        if (!S.figureRef || !S.figureRef.getNumBones) return;
+        S.figureRef.getNumBones();
+    } catch (e) {
+        return;
+    }
+
+    var fps = Scene.getTimeStep().valueOf();
+    var frame = Math.round(Scene.getTime().valueOf() / fps);
+
+    if (frame === S.lastFrame) {
+        if (S.scrubbing) {
+            var now = new Date().getTime();
+            if ((now - S.lastScrubTime) > 200) {
+                S.scrubbing = false;
+                if (S.jcmsDisabled) setJCMsActive(true);
+                if (S.layers.length > 0) {
+                    var blended = evaluateAtFrame(frame);
+                    applyToScene(blended, false);
+                }
+            }
+        }
+        return;
+    }
+
+    S.lastFrame = frame;
+    S.scrubbing = true;
+    S.lastScrubTime = new Date().getTime();
+
+    if (S.layers.length === 0) return;
+
+    var t0 = new Date().getTime();
+    var blended = evaluateAtFrame(frame);
+    var t1 = new Date().getTime();
+    var written = applyToScene(blended, true);
+    var t2 = new Date().getTime();
+
+    S.perfLog.push({ frame: frame, evalMs: t1-t0, applyMs: t2-t1, bonesWritten: written });
+    if (S.perfLog.length > 100) S.perfLog.shift();
+}
+
+// ================================================================
+//  TIMER MANAGEMENT
+// ================================================================
+
+function startTimer() {
+    if (S.timerRunning) return; // already running
+    if (!S.timer) {
+        S.timer = new DzTimer();
+        S.timer.interval = 33; // ~30fps
+        S.timer.singleShot = false;
+        connect(S.timer, "timeout()", onTimerTick);
+    }
+    S.timer.start();
+    S.timerRunning = true;
+    print("  ALP: Timer started");
+}
+
+function stopTimer() {
+    if (S.timer && S.timerRunning) {
+        S.timer.stop();
+        S.timerRunning = false;
+        print("  ALP: Timer stopped");
+    }
+}
+
+// ================================================================
+//  PERF
+// ================================================================
+
+function getPerfSummary() {
+    if (S.perfLog.length === 0) return "No data yet - scrub the timeline first";
+    var tE = 0, tA = 0, tB = 0;
+    for (var i = 0; i < S.perfLog.length; i++) {
+        tE += S.perfLog[i].evalMs;
+        tA += S.perfLog[i].applyMs;
+        tB += S.perfLog[i].bonesWritten;
+    }
+    var n = S.perfLog.length;
+    return "Samples: " + n +
+        "  |  Eval: " + (tE/n).toFixed(1) + "ms" +
+        "  |  Apply: " + (tA/n).toFixed(1) + "ms" +
+        "  |  Bones/frame: " + Math.round(tB/n);
+}
+
+// ================================================================
+//  UI (non-blocking action menu)
+// ================================================================
+
+function buildUI() {
+    var dlg = new DzBasicDialog();
+    dlg.caption = "AnimLayerPro - POC";
+    dlg.setFixedWidth(500);
+
+    // -- Figure info --
+    var figLbl = new DzLabel(dlg);
+    figLbl.text = "<b>" + S.figureLabel + "</b> (" + S.figureGen.toUpperCase() +
+        ") | " + S.boneNames.length + " bones" +
+        (S.timerRunning ? " | TIMER ON" : " | timer off");
+    dlg.addWidget(figLbl);
+
+    // -- Layer list --
+    var sep1 = new DzLabel(dlg);
+    sep1.text = "---------------------------------------------------";
+    dlg.addWidget(sep1);
+
+    var layerLbl = new DzLabel(dlg);
+    if (S.layers.length === 0) {
+        layerLbl.text = "(no layers)";
+    } else {
+        var lines = [];
+        for (var i = S.layers.length - 1; i >= 0; i--) {
+            var L = S.layers[i];
+            var prefix = (i === S.activeLayerIndex) ? " > " : "   ";
+            var modeStr = (L.mode === BLEND_OVERRIDE) ? "OVR" : "ADD";
+            var flags = "";
+            if (L.muted) flags += " [M]";
+            if (L.solo) flags += " [S]";
+
+            var keyCount = 0;
+            for (var bn in L.curves) {
+                for (var ch in L.curves[bn]) keyCount += L.curves[bn][ch].length;
+            }
+            lines.push(prefix + L.name + "  (" + modeStr + " " +
+                Math.round(L.weight * 100) + "%" + flags + ")  [" + keyCount + " keys]");
+        }
+        layerLbl.text = lines.join("\n");
+    }
+    dlg.addWidget(layerLbl);
+
+    var sep2 = new DzLabel(dlg);
+    sep2.text = "---------------------------------------------------";
+    dlg.addWidget(sep2);
+
+    // -- Perf --
+    var perfLbl = new DzLabel(dlg);
+    perfLbl.text = "Perf: " + getPerfSummary();
+    dlg.addWidget(perfLbl);
+
+    var sep3 = new DzLabel(dlg);
+    sep3.text = "---------------------------------------------------";
+    dlg.addWidget(sep3);
+
+    // -- Action buttons --
+    // Each button does its thing then closes the dialog so you can work.
+    // Re-run the script to reopen.
+
+    var statusLbl = new DzLabel(dlg);
+    statusLbl.text = "Pick an action (dialog closes after, re-run to reopen):";
+    dlg.addWidget(statusLbl);
+
+    var btnImport = new DzPushButton(dlg);
+    btnImport.text = "Import Base Animation -> Layer";
+    btnImport.maxWidth = 280;
+    dlg.addWidget(btnImport);
+    connect(btnImport, "clicked()", function () {
+        var layer = createLayer("Base Animation", BLEND_ADDITIVE);
+        var kc = importDazAnimation(layer);
+        S.lastFrame = -1;
+        print("  ALP: Imported " + kc + " keyframes");
+        dlg.close();
+    });
+
+    var btnCapture = new DzPushButton(dlg);
+    btnCapture.text = "Capture Current Pose -> Active Layer";
+    btnCapture.maxWidth = 280;
+    dlg.addWidget(btnCapture);
+    connect(btnCapture, "clicked()", function () {
+        if (S.layers.length === 0) { print("  ALP: No layers - create one first"); return; }
+        var fps = Scene.getTimeStep().valueOf();
+        var frame = Math.round(Scene.getTime().valueOf() / fps);
+        captureCurrentPose(S.layers[S.activeLayerIndex], frame);
+        S.lastFrame = -1;
+        print("  ALP: Captured pose at frame " + frame + " into '" + S.layers[S.activeLayerIndex].name + "'");
+        dlg.close();
+    });
+
+    var btnAdditive = new DzPushButton(dlg);
+    btnAdditive.text = "+ Additive Layer";
+    btnAdditive.maxWidth = 140;
+    dlg.addWidget(btnAdditive);
+    connect(btnAdditive, "clicked()", function () {
+        var L = createLayer("Additive " + S.nextId, BLEND_ADDITIVE);
+        print("  ALP: Created '" + L.name + "'");
+        dlg.close();
+    });
+
+    var btnOverride = new DzPushButton(dlg);
+    btnOverride.text = "+ Override Layer";
+    btnOverride.maxWidth = 140;
+    dlg.addWidget(btnOverride);
+    connect(btnOverride, "clicked()", function () {
+        var L = createLayer("Override " + S.nextId, BLEND_OVERRIDE);
+        print("  ALP: Created '" + L.name + "'");
+        dlg.close();
+    });
+
+    var btnDelete = new DzPushButton(dlg);
+    btnDelete.text = "Delete Active Layer";
+    btnDelete.maxWidth = 150;
+    dlg.addWidget(btnDelete);
+    connect(btnDelete, "clicked()", function () {
+        if (S.layers.length === 0) return;
+        var name = S.layers[S.activeLayerIndex].name;
+        removeLayer(S.activeLayerIndex);
+        S.lastFrame = -1;
+        print("  ALP: Deleted '" + name + "'");
+        dlg.close();
+    });
+
+    // -- Weight --
+    var weightSlider = new DzIntSlider(dlg);
+    weightSlider.min = 0;
+    weightSlider.max = 100;
+    weightSlider.value = (S.activeLayerIndex >= 0 && S.activeLayerIndex < S.layers.length)
+        ? Math.round(S.layers[S.activeLayerIndex].weight * 100) : 100;
+    weightSlider.label = "Active Layer Weight";
+    dlg.addWidget(weightSlider);
+
+    connect(weightSlider, "valueChanged(int)", function (val) {
+        if (S.activeLayerIndex >= 0 && S.activeLayerIndex < S.layers.length) {
+            S.layers[S.activeLayerIndex].weight = val / 100.0;
+            S.lastFrame = -1;
+        }
+    });
+
+    // -- Mute/Solo/Mode --
+    var btnMute = new DzPushButton(dlg);
+    btnMute.text = "Toggle Mute";
+    btnMute.maxWidth = 100;
+    dlg.addWidget(btnMute);
+    connect(btnMute, "clicked()", function () {
+        if (S.activeLayerIndex < 0 || S.activeLayerIndex >= S.layers.length) return;
+        S.layers[S.activeLayerIndex].muted = !S.layers[S.activeLayerIndex].muted;
+        S.lastFrame = -1;
+        dlg.close();
+    });
+
+    var btnSolo = new DzPushButton(dlg);
+    btnSolo.text = "Toggle Solo";
+    btnSolo.maxWidth = 100;
+    dlg.addWidget(btnSolo);
+    connect(btnSolo, "clicked()", function () {
+        if (S.activeLayerIndex < 0 || S.activeLayerIndex >= S.layers.length) return;
+        var wasS = S.layers[S.activeLayerIndex].solo;
+        for (var i = 0; i < S.layers.length; i++) S.layers[i].solo = false;
+        S.layers[S.activeLayerIndex].solo = !wasS;
+        S.lastFrame = -1;
+        dlg.close();
+    });
+
+    var btnMode = new DzPushButton(dlg);
+    btnMode.text = "Toggle Add/Override";
+    btnMode.maxWidth = 150;
+    dlg.addWidget(btnMode);
+    connect(btnMode, "clicked()", function () {
+        if (S.activeLayerIndex < 0 || S.activeLayerIndex >= S.layers.length) return;
+        var L = S.layers[S.activeLayerIndex];
+        L.mode = (L.mode === BLEND_ADDITIVE) ? BLEND_OVERRIDE : BLEND_ADDITIVE;
+        S.lastFrame = -1;
+        dlg.close();
+    });
+
+    // -- Layer nav --
+    var btnPrev = new DzPushButton(dlg);
+    btnPrev.text = "< Prev Layer";
+    btnPrev.maxWidth = 100;
+    dlg.addWidget(btnPrev);
+    connect(btnPrev, "clicked()", function () {
+        if (S.activeLayerIndex > 0) S.activeLayerIndex--;
+        dlg.close();
+    });
+
+    var btnNext = new DzPushButton(dlg);
+    btnNext.text = "Next Layer >";
+    btnNext.maxWidth = 100;
+    dlg.addWidget(btnNext);
+    connect(btnNext, "clicked()", function () {
+        if (S.activeLayerIndex < S.layers.length - 1) S.activeLayerIndex++;
+        dlg.close();
+    });
+
+    var sep4 = new DzLabel(dlg);
+    sep4.text = "---------------------------------------------------";
+    dlg.addWidget(sep4);
+
+    // -- Timer control --
+    var btnTimer = new DzPushButton(dlg);
+    btnTimer.text = S.timerRunning ? "Stop Timer (pause blending)" : "Start Timer (enable blending)";
+    btnTimer.maxWidth = 250;
+    dlg.addWidget(btnTimer);
+    connect(btnTimer, "clicked()", function () {
+        if (S.timerRunning) stopTimer(); else startTimer();
+        dlg.close();
+    });
+
+    // -- Bake --
+    var btnBake = new DzPushButton(dlg);
+    btnBake.text = "Bake to DAZ Timeline";
+    btnBake.maxWidth = 180;
+    dlg.addWidget(btnBake);
+    connect(btnBake, "clicked()", function () {
+        if (S.layers.length === 0) return;
+        var range = Scene.getPlayRange();
+        var fps = Scene.getTimeStep().valueOf();
+        var sf = Math.round(range.start.valueOf() / fps);
+        var ef = Math.round(range.end.valueOf() / fps);
+        var ok = MessageBox.question(
+            "Bake frames " + sf + "-" + ef + " to DAZ?\nWrites keyframes to every bone at every frame.",
+            "Bake", "&Bake", "&Cancel"
+        );
+        if (ok !== 0) return;
+        bakeToDaz(sf, ef);
+        dlg.close();
+    });
+
+    // -- Reset --
+    var btnReset = new DzPushButton(dlg);
+    btnReset.text = "RESET (clear all layers + stop timer)";
+    btnReset.maxWidth = 280;
+    dlg.addWidget(btnReset);
+    connect(btnReset, "clicked()", function () {
+        var ok = MessageBox.question("Clear all layers and stop timer?", "Reset", "&Yes", "&No");
+        if (ok !== 0) return;
+        stopTimer();
+        S.layers = [];
+        S.nextId = 1;
+        S.activeLayerIndex = 0;
+        S.lastApplied = {};
+        S.lastFrame = -1;
+        S.perfLog = [];
+        if (S.jcmsDisabled) setJCMsActive(true);
+        print("  ALP: Reset complete");
+        dlg.close();
+    });
+
+    return dlg;
+}
+
+// ================================================================
+//  MAIN
+// ================================================================
+
+// Get selected figure (or reuse existing)
+var oNode = Scene.getPrimarySelection();
+var oFigure = null;
+
+if (oNode) {
+    if (oNode.inherits("DzSkeleton")) oFigure = oNode;
+    else if (oNode.inherits("DzBone")) oFigure = oNode.getSkeleton();
+}
+
+// If we have a stored figure but user selected a different one, re-init
+if (oFigure && S.initialized && oFigure.getName() !== S.figureName) {
+    var switchOk = MessageBox.question(
+        "Switch from " + S.figureLabel + " to " + oFigure.getLabel() + "?\nThis clears all layers.",
+        "Switch Figure", "&Switch", "&Keep Current"
+    );
+    if (switchOk === 0) {
+        stopTimer();
+        S.layers = [];
+        S.nextId = 1;
+        S.activeLayerIndex = 0;
+        S.lastApplied = {};
+        S.lastFrame = -1;
+        S.perfLog = [];
+        S.jcmCache = null;
+        S.initialized = false;
+    } else {
+        oFigure = S.figureRef; // keep current
+    }
+}
+
+// Use stored figure if nothing selected
+if (!oFigure && S.initialized) {
+    oFigure = S.figureRef;
+}
+
+if (!oFigure) {
+    MessageBox.information("Select a Genesis 8 or 9 figure first.", "No Selection", "&OK");
+    throw "No selection";
+}
+
+// Init if needed
+if (!S.initialized) {
+    var result = initFigure(oFigure);
+    print("-------------------------------------------");
+    print("  AnimLayerPro POC - INITIALIZED");
+    print("  Figure: " + S.figureLabel);
+    print("  Gen: " + result.gen.toUpperCase() + " | Bones: " + result.boneCount);
+    print("-------------------------------------------");
+}
+
+// Show action menu (blocks until user picks action or cancels)
+var dlg = buildUI();
+dlg.exec();
+
+// Dialog is gone - user is free to work in DAZ.
+// Timer keeps running in background if started.
+print("  ALP: Dialog closed. Timer " + (S.timerRunning ? "running" : "stopped") +
+    ". Layers: " + S.layers.length + ". Re-run script to reopen.");
